@@ -11,10 +11,11 @@ from unittest.mock import Mock, patch
 from PIL import Image
 
 from experiments.benchmarks.receipt_benchmark import (
-    SCORABLE, digest_json, gemini_request, item_counts, load_results,
-    prepare_examples, run_benchmark, score_example, select_test_examples,
+    SCORABLE, SROIE_SCHEMA, digest_json, gemini_request, item_counts, load_results,
+    prepare_examples, prepare_sroie_examples, run_benchmark, run_configuration, score_example, select_test_examples,
     summarize_records, valid_schema, wilson_interval, write_json,
 )
+from experiments.ocr_a100.receipt_schema import RECEIPT_FIELDS, normalized_receipt, supervised_answer, valid_receipt
 
 
 def item(name="MILK", price="10,000"):
@@ -26,6 +27,79 @@ def receipt(items=None, total="10,000"):
 
 
 class BenchmarkMetricsTests(unittest.TestCase):
+    def test_shared_targets_mask_unlabeled_values_without_scoring_them(self):
+        legacy = {"company": "Café", "date": "01/02/2026", "address": "Main St", "total": "5.00"}
+        headers = normalized_receipt(legacy)
+        items = normalized_receipt(receipt([item(price="5.00")], "5.00"))
+        self.assertEqual(tuple(headers), RECEIPT_FIELDS)
+        self.assertTrue(valid_receipt(headers) and valid_receipt(items))
+        self.assertIsNone(headers["items"])
+        self.assertIsNone(items["merchant"])
+        for target, dataset, count in ((headers, "sroie", 1), (items, "cord", 3)):
+            text, masked = supervised_answer(target, dataset)
+            self.assertEqual(json.loads(text), target)
+            self.assertEqual([text[start:end] for start, end in masked], ["null"] * count)
+
+        # A CORD model can get the total right while leaving SROIE headers unsupplied.
+        scores = score_example({"prediction": items, "status": "ok"}, legacy,
+                               target_schema=SROIE_SCHEMA, prompt_mode="native")
+        self.assertTrue(scores["total_correct"])
+        self.assertTrue(scores["schema_valid"])
+        self.assertFalse(scores["header_matches"]["company"])
+        self.assertNotIn("item_matched", scores)
+        self.assertFalse(score_example({"prediction": items, "status": "invalid_output"}, receipt(),
+                                       prompt_mode="native")["schema_valid"])
+
+    def test_native_run_configuration_uses_adapter_prompt_instead_of_dataset_prompt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            (path / "adapter_model.safetensors").write_bytes(b"test weights")
+            write_json(path / "deployment_config.json", {"question": "Original item prompt", "max_new_tokens": 200})
+            config = {"question": "SROIE header prompt", "target_schema": SROIE_SCHEMA, "prompt_mode": "native"}
+            native = run_configuration("cord_smolvlm", config, path, path, 768, 2048, "gemini-test")
+            self.assertEqual(native["question"], "Original item prompt")
+            self.assertEqual(native["schema"], "items_and_total_v1")
+            self.assertEqual(native["max_new_tokens"], 200)
+            config["prompt_mode"] = "dataset"
+            transfer = run_configuration("cord_smolvlm", config, path, path, 768, 2048, "gemini-test")
+            self.assertEqual(transfer["question"], "SROIE header prompt")
+            self.assertNotEqual(digest_json(native), digest_json(transfer))
+
+    def test_sroie_credits_matching_headers_but_has_no_item_score(self):
+        gold = {"company": "Corner Shop", "date": "09/02/2018", "address": "Main St", "total": "436.20"}
+        examples = [{"id": "good", "reference": gold}, {"id": "bad", "reference": gold}]
+        records = {"cord_smolvlm": [
+            {"example_id": "good", "status": "ok", "prediction": dict(gold, company=" corner  shop ", date="2018-02-09")},
+            {"example_id": "bad", "status": "invalid_output", "prediction": None},
+        ]}
+        report = summarize_records(records, examples, ["cord_smolvlm"], target_schema=SROIE_SCHEMA)
+        row = report["summary"][0]
+        self.assertEqual(row["paired_receipts"], 2)
+        self.assertEqual(row["total_accuracy"], 0.5)
+        self.assertEqual(row["schema_valid_rate"], 0.5)
+        self.assertEqual(row["header_accuracy"], {"company": 0.5, "date": 0, "address": 0.5})
+        self.assertIsNone(row["item_f1"])
+
+    def test_sroie_excludes_training_overlap_and_conflicting_duplicates(self):
+        gold = {"company": "Shop", "date": "Today", "address": "Main St", "total": "10.00"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for folder in ("train/img", "test/img", "test/entities"):
+                (root / folder).mkdir(parents=True)
+            Image.new("RGB", (10, 10), "white").save(root / "train/img/train.jpg")
+            write_json(root / "deployment_config.json", {"question": "Extract company, date, address and total."})
+            fixtures = [("overlap", "white", gold), ("keep", "black", gold), ("keep_copy", "black", gold),
+                        ("conflict", "red", gold), ("conflict_copy", "red", dict(gold, total="99.00"))]
+            for name, color, reference in fixtures:
+                Image.new("RGB", (10, 10), color).save(root / "test/img" / f"{name}.jpg")
+                write_json(root / "test/entities" / f"{name}.txt", reference)
+            config = prepare_sroie_examples(root, root, root / "results", limit=0)
+            self.assertEqual([example["source_id"] for example in config["examples"]], ["keep"])
+            self.assertEqual(config["selection"], {"labeled_test_rows": 5, "training_overlap_rows": 1,
+                                                   "duplicate_rows": 1, "conflicting_duplicate_rows": 2,
+                                                   "eligible_test_rows": 1})
+            self.assertTrue(Path(config["examples"][0]["image_path"]).is_file())
+
     def test_duplicate_aware_item_matching_is_order_independent(self):
         gold = receipt([item(), item(), item("BREAD", "5,000")], "25,000")
         prediction = receipt([item("bread", "5,000"), item(" milk ")], "25,000")

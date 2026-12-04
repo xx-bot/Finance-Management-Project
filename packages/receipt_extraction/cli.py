@@ -1,4 +1,4 @@
-"""Command-line entry point for the current Gemini items-and-total workflow."""
+"""Extract receipt items, merchant, total and category suggestions with Gemini."""
 
 import argparse
 import json

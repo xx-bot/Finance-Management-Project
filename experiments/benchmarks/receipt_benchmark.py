@@ -1,6 +1,6 @@
-"""Compare receipt extractors on the exact held-out CORD images in the training manifest.
+"""Compare receipt extractors on the CORD and SROIE test splits.
 
-python -m experiments.benchmarks.receipt_benchmark --prepare --models cord_smolvlm sroie_smolvlm gemini --limit 10
+python -m experiments.benchmarks.receipt_benchmark --dataset both --prepare --models cord_smolvlm sroie_smolvlm --limit 10
 Predictions are cached per image, model weights and request settings. No training occurs.
 """
 
@@ -20,11 +20,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from receipt_extraction.config import project_root
+from experiments.ocr_a100.receipt_schema import SCHEMA_VERSION, labeled_projection, normalized_receipt
 
 ROOT = project_root()
 DEFAULT_CORD = ROOT / "model/smolvlm-cord-items-lora"
 DEFAULT_OLD = ROOT / "model/smolvlm-receipt-lora"
+DEFAULT_SROIE = ROOT / "dataset/SROIE2019"
 DEFAULT_OUTPUT = ROOT / "results/model_comparison"
+CORD_SCHEMA = "items_and_total_with_nested_sub_items"
+SROIE_SCHEMA = "receipt_headers"
+SROIE_HEADERS = ("company", "date", "address")
+SMOLVLM_MODELS = ("cord_smolvlm", "sroie_smolvlm")
 MODEL_LABELS = {
     "cord_smolvlm": "CORD SmolVLM",
     "sroie_smolvlm": "Earlier SROIE SmolVLM (item prompt)",
@@ -32,7 +38,7 @@ MODEL_LABELS = {
 }
 from receipt_extraction.schemas import ITEM_FIELDS, item_schema
 from receipt_extraction.validation import valid_schema
-from receipt_extraction.providers.gemini import generate_items_response, token_usage
+from receipt_extraction.providers.gemini import ITEM_PROMPT, generate_items_response, token_usage
 SCORABLE = {"ok", "invalid_output"}
 
 
@@ -123,10 +129,13 @@ def prepare_examples(adapter=DEFAULT_CORD, output=DEFAULT_OUTPUT, limit=10, seed
                 if image_digest(image) != example["id"]:
                     raise ValueError(f"Cached image does not match manifest: {path}")
         else:
-            from datasets import load_dataset
+            from datasets import Image as DatasetImage, load_dataset
             key = (example["dataset_id"], example["dataset_revision"], example["source_split"])
             if key not in datasets:
-                datasets[key] = load_dataset(key[0], revision=key[1], split=key[2])
+                repo, revision, split = key
+                # Restrict the files as well as the split so Datasets skips the training shards.
+                datasets[key] = load_dataset(repo, revision=revision, split=split,
+                                             data_files={split: f"data/{split}-*.parquet"}).cast_column("image", DatasetImage())
             image = datasets[key][example["source_index"]]["image"]
             rgb = ImageOps.exif_transpose(image).convert("RGB")
             if image_digest(rgb) != example["id"]:
@@ -138,9 +147,85 @@ def prepare_examples(adapter=DEFAULT_CORD, output=DEFAULT_OUTPUT, limit=10, seed
     deployment = read_json(Path(adapter) / "deployment_config.json")
     config = {"examples": examples, "question": deployment["question"], "seed": seed,
               "source_manifest_sha256": file_digest(Path(adapter) / "dataset_manifest.json"),
-              "dataset_revisions": manifest["datasets"], "target_schema": "items_and_total_with_nested_sub_items"}
+              "dataset_revisions": manifest["datasets"], "target_schema": CORD_SCHEMA}
     write_json(output / "examples.json", config)
     return config
+
+
+def prepare_sroie_examples(dataset=DEFAULT_SROIE, adapter=DEFAULT_OLD, output=DEFAULT_OUTPUT / "sroie",
+                          limit=10, seed=42):
+    """Pair test photos with entity labels and exclude exact image overlap with training."""
+    from PIL import Image, ImageOps
+
+    if limit < 0:
+        raise ValueError("limit must be nonnegative; 0 selects the whole test split")
+    dataset, adapter, output = Path(dataset), Path(adapter), Path(output)
+    train_images = sorted((dataset / "train/img").glob("*.jpg"))
+    test_dir = dataset / "test"
+    annotations = sorted((test_dir / "entities").glob("*.txt"))
+    if not train_images or not annotations:
+        raise FileNotFoundError(f"Expected SROIE train/img, test/img and test/entities under {dataset}")
+
+    train_hashes = set()
+    for path in train_images:
+        with Image.open(path) as image:
+            train_hashes.add(image_digest(image))
+
+    groups = {}
+    overlap = 0
+    for annotation in annotations:
+        path = test_dir / "img" / f"{annotation.stem}.jpg"
+        reference = read_json(annotation)
+        if not valid_target_schema(reference, SROIE_SCHEMA):
+            raise ValueError(f"Invalid SROIE entity annotation: {annotation}")
+        with Image.open(path) as image:
+            fingerprint = image_digest(image)
+        if fingerprint in train_hashes:
+            overlap += 1
+            continue
+        example = {"id": fingerprint, "dataset_id": "SROIE2019", "source_split": "test",
+                   "source_id": annotation.stem, "reference": reference}
+        groups.setdefault(fingerprint, []).append((path, example))
+
+    eligible = []
+    conflicts = duplicates = 0
+    for group in groups.values():
+        first = group[0][1]["reference"]
+        if all(example["reference"] == first for _, example in group):
+            eligible.append(group[0])
+            duplicates += len(group) - 1
+        else:
+            conflicts += len(group)
+    if not eligible:
+        raise ValueError("No SROIE test images remain after the overlap and duplicate checks")
+    selected = random.Random(seed).sample(eligible, limit) if 0 < limit < len(eligible) else eligible
+
+    examples = []
+    for source, example in selected:
+        path = output / "test_images" / f"{example['id']}.png"
+        if path.exists():
+            with Image.open(path) as image:
+                if image_digest(image) != example["id"]:
+                    raise ValueError(f"Cached image does not match SROIE source: {path}")
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with Image.open(source) as image:
+                ImageOps.exif_transpose(image).convert("RGB").save(path)
+        examples.append({**example, "image_path": str(path.resolve())})
+    config = {"examples": examples, "question": read_json(adapter / "deployment_config.json")["question"],
+              "seed": seed, "target_schema": SROIE_SCHEMA,
+              "selection": {"labeled_test_rows": len(annotations), "training_overlap_rows": overlap,
+                            "duplicate_rows": duplicates, "conflicting_duplicate_rows": conflicts,
+                            "eligible_test_rows": len(eligible)}}
+    write_json(output / "examples.json", config)
+    return config
+
+
+def valid_target_schema(value, target_schema):
+    if target_schema == SROIE_SCHEMA:
+        return (isinstance(value, dict) and value.keys() == {*SROIE_HEADERS, "total"}
+                and all(isinstance(field, str) for field in value.values()))
+    return valid_schema(value)
 
 
 def normalized(value):
@@ -164,14 +249,24 @@ def item_counts(prediction, descriptions_only=False):
     return result
 
 
-def score_example(record, reference):
+def score_example(record, reference, *, target_schema=CORD_SCHEMA, prompt_mode="dataset"):
     prediction = record.get("prediction")
+    if prompt_mode == "native":
+        dataset = "sroie" if target_schema == SROIE_SCHEMA else "cord"
+        prediction = labeled_projection(prediction, dataset, legacy_keys=True)
     total_labeled = reference.get("total") is not None
     total_correct = (total_labeled and isinstance(prediction, dict)
                      and isinstance(prediction.get("total"), str)
                      and prediction["total"].strip() == reference["total"].strip())
-    scores = {"schema_valid": valid_schema(prediction), "full_receipt_exact": prediction == reference,
+    schema_valid = (record["status"] == "ok" if prompt_mode == "native" else valid_target_schema(prediction, target_schema))
+    scores = {"schema_valid": schema_valid, "full_receipt_exact": prediction == reference,
               "total_labeled": total_labeled, "total_correct": bool(total_correct)}
+    if target_schema == SROIE_SCHEMA:
+        scores["header_matches"] = {
+            field: isinstance(prediction, dict) and normalized(prediction.get(field)) == normalized(reference[field])
+            for field in SROIE_HEADERS
+        }
+        return scores
     for prefix, descriptions_only in (("item", False), ("description", True)):
         gold, predicted = item_counts(reference, descriptions_only), item_counts(prediction, descriptions_only)
         scores.update({f"{prefix}_matched": sum((gold & predicted).values()),
@@ -191,9 +286,9 @@ def wilson_interval(hits, count):
             1.0 if hits == count else min(1.0, center + half))
 
 
-def summarize_records(records_by_model, examples, models=None):
+def summarize_records(records_by_model, examples, models=None, *, target_schema=CORD_SCHEMA, prompt_mode="dataset"):
     """Use the same receipts for every accuracy comparison; operational failures stay visible."""
-    models = list(models or MODEL_LABELS)
+    models = list(models or (SMOLVLM_MODELS if target_schema == SROIE_SCHEMA else MODEL_LABELS))
     ids = {example["id"] for example in examples}
     by_model = {model: {row["example_id"]: row for row in records_by_model.get(model, [])
                         if row["example_id"] in ids} for model in models}
@@ -207,7 +302,7 @@ def summarize_records(records_by_model, examples, models=None):
         scores = []
         for key in sorted(common):
             row = by_model[model][key]
-            score = score_example(row, references[key])
+            score = score_example(row, references[key], target_schema=target_schema, prompt_mode=prompt_mode)
             scores.append(score)
             details.append({"model": model, "example_id": key, **score,
                             "latency_seconds": row.get("latency_seconds"), "status": row["status"]})
@@ -215,7 +310,12 @@ def summarize_records(records_by_model, examples, models=None):
         totals = sum(row["total_labeled"] for row in scores)
         hits = sum(row["total_correct"] for row in scores)
         lo, hi = wilson_interval(hits, totals)
-        result = {"model": model, "label": MODEL_LABELS.get(model, model), "selected_receipts": len(ids),
+        label = MODEL_LABELS.get(model, model)
+        if prompt_mode == "native" and model in SMOLVLM_MODELS:
+            label = {"sroie_smolvlm": "SROIE SmolVLM (native)", "cord_smolvlm": "CORD SmolVLM (native)"}[model]
+        elif target_schema == SROIE_SCHEMA:
+            label = {"sroie_smolvlm": "SROIE SmolVLM", "cord_smolvlm": "CORD SmolVLM (header prompt)"}.get(model, label)
+        result = {"model": model, "label": label, "prompt_mode": prompt_mode, "selected_receipts": len(ids),
                   "attempted_receipts": len(rows), "pending_receipts": len(ids) - len(rows),
                   "execution_devices": ", ".join(sorted({row.get("execution_device", "unknown") for row in rows})),
                   "operational_errors": sum(row["status"] not in SCORABLE for row in rows),
@@ -224,12 +324,17 @@ def summarize_records(records_by_model, examples, models=None):
                   "schema_valid_rate": sum(row["schema_valid"] for row in scores) / count if count else None,
                   "full_receipt_exact_match": sum(row["full_receipt_exact"] for row in scores) / count if count else None}
         for prefix in ("item", "description"):
-            matched = sum(row[f"{prefix}_matched"] for row in scores)
-            gold = sum(row[f"{prefix}_reference"] for row in scores)
-            predicted = sum(row[f"{prefix}_predicted"] for row in scores)
+            matched = sum(row.get(f"{prefix}_matched", 0) for row in scores)
+            gold = sum(row.get(f"{prefix}_reference", 0) for row in scores)
+            predicted = sum(row.get(f"{prefix}_predicted", 0) for row in scores)
             result[f"{prefix}_precision"] = matched / predicted if predicted else (0.0 if gold else None)
             result[f"{prefix}_recall"] = matched / gold if gold else None
             result[f"{prefix}_f1"] = 2 * matched / (gold + predicted) if gold + predicted else None
+        if target_schema == SROIE_SCHEMA:
+            result["header_accuracy"] = {
+                field: sum(row["header_matches"][field] for row in scores) / count if count else None
+                for field in SROIE_HEADERS
+            }
         paired = [by_model[model][key] for key in common]
         times = [row["latency_seconds"] for row in paired if row.get("latency_seconds") is not None]
         memory = [row["peak_gpu_gib"] for row in paired if row.get("peak_gpu_gib") is not None]
@@ -240,22 +345,33 @@ def summarize_records(records_by_model, examples, models=None):
             counts = [value for value in counts if isinstance(value, (int, float))]
             result[f"api_{field}"] = sum(counts) if counts else None
         summary.append(result)
-    return {"paired_example_ids": sorted(common), "summary": summary, "per_receipt": details,
+    task_notes = (["Both adapters used the SROIE header prompt. Item metrics are unavailable because the entity annotations do not label items.",
+                   "Company, date and address matches ignore case and normalize whitespace and Unicode. Date formats are compared as written."]
+                  if target_schema == SROIE_SCHEMA else
+                  ["Both adapters used the CORD item prompt. The SROIE adapter is a task-transfer baseline.",
+                   "Item F1 is a duplicate-aware multiset of main descriptions, quantities, unit prices and line amounts. Nested items affect full-receipt exact match."])
+    if prompt_mode == "native":
+        task_notes[0] = ("Each model used its native prompt. Predictions were mapped to a common receipt shape. "
+                         "Scores compare only annotated fields; schema validity checks the raw answer against its native format.")
+    return {"target_schema": target_schema, "prompt_mode": prompt_mode,
+            "paired_example_ids": sorted(common), "summary": summary, "per_receipt": details,
             "notes": ["Accuracy uses the intersection of receipts with returned outputs for all requested models.",
-                      "Invalid outputs count as errors. Network, quota, OOM and other operational failures are excluded from paired accuracy and reported separately.",
-                      "The earlier adapter was trained on SROIE receipt fields; its item-prompt result is a task-transfer baseline.",
+                      "Unparseable outputs score as failures. A parseable response can receive field credit even when its schema is invalid. Operational failures are reported separately and excluded from paired accuracy.",
                       "Totals use exact printed strings after trimming outer whitespace; no locale-specific money conversion is guessed.",
-                      "Item F1 is a duplicate-aware multiset of main descriptions, quantities, unit prices and line amounts. Nested items affect full-receipt exact match.",
+                      *task_notes,
                       "Latency excludes model loading, includes API network time, has no warm-up call, and is hardware/service dependent."]}
 
 
 def run_configuration(model, examples_config, cord_adapter, old_adapter, image_edge, max_tokens, gemini_model):
     settings = {"model": model, "question": examples_config["question"], "image_longest_edge": image_edge,
-                "max_new_tokens": max_tokens, "confidence": False, "schema": "items_and_total_v1",
+                "max_new_tokens": max_tokens, "confidence": False,
+                "schema": "receipt_headers_v1" if examples_config.get("target_schema") == SROIE_SCHEMA else "items_and_total_v1",
                 "runner_version": 1, "decoding": "greedy" if model != "gemini" else "provider_default_minimal_thinking"}
     if model == "gemini":
         import importlib.metadata
         settings.update(api_model=gemini_model, sdk_version=importlib.metadata.version("google-genai"), schema_depth=3)
+        if examples_config.get("prompt_mode") == "native":
+            settings.update(question=ITEM_PROMPT, schema="items_and_total_v1")
     else:
         import torch
         adapter = Path(cord_adapter if model == "cord_smolvlm" else old_adapter)
@@ -263,6 +379,13 @@ def run_configuration(model, examples_config, cord_adapter, old_adapter, image_e
                         deployment=read_json(adapter / "deployment_config.json"),
                         cuda_device=torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
                         torch_version=torch.__version__, quantization="nf4")
+        if examples_config.get("prompt_mode") == "native":
+            deployment = settings["deployment"]
+            settings.update(question=deployment["question"],
+                            schema="receipt_headers_v1" if model == "sroie_smolvlm" else "items_and_total_v1",
+                            max_new_tokens=min(max_tokens, deployment["max_new_tokens"]))
+    if examples_config.get("prompt_mode") == "native":
+        settings.update(prompt_mode="native", output_schema=SCHEMA_VERSION)
     return settings
 
 
@@ -285,11 +408,13 @@ def gemini_request(client, image_path, question, model, image_edge, max_tokens):
 
 
 def load_results(output=DEFAULT_OUTPUT, models=None, cord_adapter=DEFAULT_CORD, old_adapter=DEFAULT_OLD,
-                 image_edge=768, max_tokens=2048, gemini_model="gemini-3.5-flash-lite"):
+                 image_edge=768, max_tokens=2048, gemini_model="gemini-3.5-flash-lite", *, prompt_mode="dataset"):
     output = Path(output)
-    config = read_json(output / "examples.json")
+    config = {**read_json(output / "examples.json"), "prompt_mode": prompt_mode}
+    if models is None:
+        models = SMOLVLM_MODELS if config.get("target_schema") == SROIE_SCHEMA else MODEL_LABELS
     records = {}
-    for model in models or MODEL_LABELS:
+    for model in models:
         settings = run_configuration(model, config, cord_adapter, old_adapter, image_edge, max_tokens, gemini_model)
         path = output / "predictions" / model / f"{digest_json(settings)}.json"
         payload = read_json(path) if path.exists() else {"records": []}
@@ -310,13 +435,17 @@ def load_results(output=DEFAULT_OUTPUT, models=None, cord_adapter=DEFAULT_CORD, 
 
 def run_benchmark(output=DEFAULT_OUTPUT, models=None, cord_adapter=DEFAULT_CORD, old_adapter=DEFAULT_OLD,
                   image_edge=768, max_tokens=2048, gemini_model="gemini-3.5-flash-lite", gemini_delay=13,
-                  retry_errors=False):
+                  retry_errors=False, *, prompt_mode="dataset"):
     """Load local models sequentially; cache every response; stop Gemini on quota failure."""
     output = Path(output)
-    config = read_json(output / "examples.json")
+    config = {**read_json(output / "examples.json"), "prompt_mode": prompt_mode}
+    target_schema = config.get("target_schema", CORD_SCHEMA)
+    models = list(models or (SMOLVLM_MODELS if target_schema == SROIE_SCHEMA else MODEL_LABELS))
+    if target_schema == SROIE_SCHEMA and "gemini" in models and prompt_mode != "native":
+        raise ValueError("Choose the two SmolVLM adapters for the SROIE header benchmark. Gemini uses the CORD item schema here.")
     if image_edge < 1 or max_tokens < 1 or gemini_delay < 0:
         raise ValueError("Image/token limits must be positive and delay must be nonnegative")
-    for model_name in models or MODEL_LABELS:
+    for model_name in models:
         settings = run_configuration(model_name, config, cord_adapter, old_adapter, image_edge, max_tokens, gemini_model)
         cache_path = output / "predictions" / model_name / f"{digest_json(settings)}.json"
         payload = read_json(cache_path) if cache_path.exists() else {"configuration": settings, "records": []}
@@ -347,11 +476,10 @@ def run_benchmark(output=DEFAULT_OUTPUT, models=None, cord_adapter=DEFAULT_CORD,
                 from experiments.smolvlm.inference import ReceiptExtractor
                 adapter = cord_adapter if model_name == "cord_smolvlm" else old_adapter
                 started = time.perf_counter()
-                extractor = ReceiptExtractor(adapter, image_longest_edge=image_edge, max_new_tokens=max_tokens)
+                extractor = ReceiptExtractor(adapter, image_longest_edge=image_edge, max_new_tokens=settings["max_new_tokens"])
                 load_seconds = time.perf_counter() - started
-                # Same task prompt for both adapters; does not change their exported files.
                 extractor.prompt = extractor.processor.apply_chat_template([
-                    {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": config["question"]}]}
+                    {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": settings["question"]}]}
                 ], add_generation_prompt=True)
             for number, example in enumerate(pending, 1):
                 if not Path(example["image_path"]).is_file():
@@ -364,15 +492,20 @@ def run_benchmark(output=DEFAULT_OUTPUT, models=None, cord_adapter=DEFAULT_CORD,
                 stop = False
                 try:
                     if model_name == "gemini":
-                        row.update(gemini_request(client, example["image_path"], config["question"], gemini_model, image_edge, max_tokens))
+                        row.update(gemini_request(client, example["image_path"], settings["question"], gemini_model,
+                                                  image_edge, settings["max_new_tokens"]))
                     else:
                         torch.cuda.synchronize()
                         torch.cuda.reset_peak_memory_stats()
                         started = time.perf_counter()
                         prediction = extractor.predict(example["image_path"], with_confidence=False)
                         torch.cuda.synchronize()
-                        row.update(prediction=prediction, status="ok" if valid_schema(prediction) else "invalid_output",
+                        answer_schema = SROIE_SCHEMA if settings["schema"] == "receipt_headers_v1" else CORD_SCHEMA
+                        row.update(prediction=prediction, status="ok" if valid_target_schema(prediction, answer_schema) else "invalid_output",
                                    peak_gpu_gib=torch.cuda.max_memory_allocated() / 2**30, model_load_seconds=load_seconds)
+                    if prompt_mode == "native":
+                        row["raw_prediction"] = row["prediction"]
+                        row["prediction"] = normalized_receipt(row["raw_prediction"])
                 except Exception as exc:
                     is_model_output = model_name != "gemini" and isinstance(exc, RuntimeError) and str(exc).startswith(("Model returned invalid", "Expected a receipt JSON"))
                     row.update(status="invalid_output" if is_model_output else "operational_error", error=str(exc))
@@ -400,8 +533,9 @@ def run_benchmark(output=DEFAULT_OUTPUT, models=None, cord_adapter=DEFAULT_CORD,
                 import torch
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
-    config, records = load_results(output, models, cord_adapter, old_adapter, image_edge, max_tokens, gemini_model)
-    summary = summarize_records(records, config["examples"], models)
+    config, records = load_results(output, models, cord_adapter, old_adapter, image_edge, max_tokens, gemini_model,
+                                   prompt_mode=prompt_mode)
+    summary = summarize_records(records, config["examples"], models, target_schema=target_schema, prompt_mode=prompt_mode)
     write_json(output / "comparison_metrics.json", summary)
     return summary
 
@@ -436,8 +570,9 @@ def plot_comparison(summary, output=DEFAULT_OUTPUT):
         raise ValueError("No common completed receipts across the requested models; do not plot missing scores as zero.")
     labels = [row["label"].replace(" (item prompt)", "\n(item prompt)") for row in rows]
     fig, axes = plt.subplots(1, 3, figsize=(16, 5))
-    for axis, key, title in zip(axes, ("total_accuracy", "item_f1", "schema_valid_rate"),
-                                ("Printed total accuracy", "Main item micro F1", "Valid target schema")):
+    middle_metric = ("full_receipt_exact_match", "Full header exact match") if summary.get("target_schema") == SROIE_SCHEMA else ("item_f1", "Main item micro F1")
+    metrics = [("total_accuracy", "Printed total accuracy"), middle_metric, ("schema_valid_rate", "Valid target schema")]
+    for axis, (key, title) in zip(axes, metrics):
         values = [row[key] for row in rows]
         positions = [index for index, value in enumerate(values) if value is not None]
         axis.bar(positions, [values[index] for index in positions], color=["#207b98", "#8b9296", "#c05c23"][:len(positions)])
@@ -458,10 +593,15 @@ def plot_comparison(summary, output=DEFAULT_OUTPUT):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dataset", choices=("cord", "sroie", "both"), default="cord")
+    parser.add_argument("--prompt-mode", choices=("native", "dataset"),
+                        help="Native uses each model's original prompt and a shared output schema (default on SROIE and both). "
+                             "Dataset uses the historical shared prompt for each dataset.")
     parser.add_argument("--cord-adapter", type=Path, default=DEFAULT_CORD)
     parser.add_argument("--old-adapter", type=Path, default=DEFAULT_OLD)
-    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
-    parser.add_argument("--prepare", action="store_true", help="Download/cache the chosen held-out images.")
+    parser.add_argument("--sroie-root", type=Path, default=DEFAULT_SROIE)
+    parser.add_argument("--output", type=Path, help="Results directory. With --dataset both, each dataset gets a subdirectory.")
+    parser.add_argument("--prepare", action="store_true", help="Cache labeled test images from local SROIE and/or Hugging Face CORD.")
     parser.add_argument("--models", nargs="*", choices=list(MODEL_LABELS), default=[])
     parser.add_argument("--limit", type=int, default=10, help="Receipt count for preparation; 0 selects the full test split.")
     parser.add_argument("--seed", type=int, default=42)
@@ -471,15 +611,40 @@ def main():
     parser.add_argument("--gemini-delay", type=float, default=13)
     parser.add_argument("--retry-errors", action="store_true", help="Retry cached operational errors; may consume more API quota.")
     args = parser.parse_args()
-    audit = training_audit(args.cord_adapter)
-    write_json(args.output / "training_audit.json", audit)
-    print(json.dumps(audit, indent=2))
-    if args.prepare:
-        prepare_examples(args.cord_adapter, args.output, args.limit, args.seed)
-    if args.models:
-        summary = run_benchmark(args.output, args.models, args.cord_adapter, args.old_adapter,
-                                args.image_edge, args.max_new_tokens, args.gemini_model, args.gemini_delay, args.retry_errors)
-        print(json.dumps(summary["summary"], indent=2))
+    prompt_mode = args.prompt_mode or ("dataset" if args.dataset == "cord" else "native")
+    if args.dataset != "cord" and "gemini" in args.models and prompt_mode != "native":
+        parser.error("Gemini on SROIE requires --prompt-mode native.")
+    output = args.output or (DEFAULT_OUTPUT / "sroie" if args.dataset == "sroie" else DEFAULT_OUTPUT)
+    datasets = ("sroie", "cord") if args.dataset == "both" else (args.dataset,)
+    summaries = {}
+    for dataset in datasets:
+        dataset_output = output / dataset if args.dataset == "both" else output
+        config_path = dataset_output / "examples.json"
+        expected_schema = SROIE_SCHEMA if dataset == "sroie" else CORD_SCHEMA
+        if (args.prepare or args.models) and config_path.is_file():
+            config = read_json(config_path)
+            if config.get("target_schema", CORD_SCHEMA) != expected_schema:
+                parser.error(f"{config_path} belongs to a different dataset. Choose another --output directory.")
+        if dataset == "cord":
+            audit = training_audit(args.cord_adapter)
+            write_json(dataset_output / "training_audit.json", audit)
+            print(json.dumps(audit, indent=2))
+        if args.prepare:
+            if dataset == "sroie":
+                config = prepare_sroie_examples(args.sroie_root, args.old_adapter, dataset_output, args.limit, args.seed)
+                print(json.dumps({"dataset": dataset, "selected": len(config["examples"]), **config["selection"]}, indent=2))
+            else:
+                prepare_examples(args.cord_adapter, dataset_output, args.limit, args.seed)
+        if args.models:
+            if not config_path.is_file():
+                parser.error(f"Missing {config_path}. Run with --prepare first.")
+            summary = run_benchmark(dataset_output, args.models, args.cord_adapter, args.old_adapter,
+                                    args.image_edge, args.max_new_tokens, args.gemini_model, args.gemini_delay,
+                                    args.retry_errors, prompt_mode=prompt_mode)
+            summaries[dataset] = summary["summary"]
+            print(json.dumps({"dataset": dataset, "summary": summary["summary"]}, indent=2))
+    if len(summaries) > 1:
+        write_json(output / "multidataset_metrics.json", summaries)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,8 @@
+# Install CUDA-enabled PyTorch and torchvision for the VPS driver first.
+transformers==5.22.1
+peft==0.21.2
+accelerate>=1.8,<2
+datasets>=4,<6
+huggingface-hub>=0.34,<2
+Pillow>=10
+ipykernel>=6

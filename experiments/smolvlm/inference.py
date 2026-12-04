@@ -153,6 +153,7 @@ def main():
     parser.add_argument("--image-longest-edge", type=int, default=None)
     parser.add_argument("--offline", action="store_true", help="Use only the locally cached base model.")
     parser.add_argument("--no-confidence", action="store_true", help="Return plain fields without scores; reduces memory use.")
+    parser.add_argument("--unified-output", action="store_true", help="Return the shared receipt JSON without confidence scores.")
     parser.add_argument("--output", type=Path, help="Also save the extracted JSON to this file.")
     args = parser.parse_args()
     if not args.image.is_file():
@@ -165,7 +166,11 @@ def main():
         args.adapter, max_new_tokens=args.max_new_tokens,
         image_longest_edge=args.image_longest_edge, offline=args.offline,
     )
-    text = json.dumps(extractor.predict(args.image, with_confidence=not args.no_confidence), ensure_ascii=False, indent=2)
+    result = extractor.predict(args.image, with_confidence=not (args.no_confidence or args.unified_output))
+    if args.unified_output:
+        from experiments.ocr_a100.receipt_schema import normalized_receipt
+        result = normalized_receipt(result)
+    text = json.dumps(result, ensure_ascii=False, indent=2)
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(text + "\n", encoding="utf-8")

@@ -1,0 +1,72 @@
+name: pocket-ledger
+
+x-backend-environment: &backend-environment
+  HTTP_ADDR: :8080
+  POSTGRES_HOST: db
+  POSTGRES_PORT: "5432"
+  POSTGRES_DB: ${POSTGRES_DB:-pocket_ledger}
+  POSTGRES_USER: ${POSTGRES_USER:-pocket}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the root .env}
+  POSTGRES_SSLMODE: disable
+  GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+  GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
+  GEMINI_MAX_OUTPUT_TOKENS: ${GEMINI_MAX_OUTPUT_TOKENS:-4096}
+  ALLOW_REGISTRATION: ${ALLOW_REGISTRATION:-true}
+  SESSION_TTL: ${SESSION_TTL:-720h}
+  EXTRACTION_TIMEOUT: ${EXTRACTION_TIMEOUT:-90s}
+  EXTRACTION_CONCURRENCY: ${EXTRACTION_CONCURRENCY:-2}
+
+services:
+  db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-pocket_ledger}
+      POSTGRES_USER: ${POSTGRES_USER:-pocket}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the root .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  backend:
+    build:
+      context: ./apps/backend
+      target: runtime
+    environment: *backend-environment
+    ports:
+      - "127.0.0.1:${BACKEND_PORT:-8080}:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, wget, -q, --spider, "http://127.0.0.1:8080/health/ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 10s
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+
+  tests:
+    profiles: [test]
+    build:
+      context: ./apps/backend
+      target: test
+    environment:
+      <<: *backend-environment
+      GEMINI_API_KEY: ""
+      TEST_DATABASE: "true"
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  postgres_data:

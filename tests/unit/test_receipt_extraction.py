@@ -14,7 +14,8 @@ from unittest.mock import Mock, patch
 from receipt_extraction import ExtractionResult, GeminiReceiptExtractor
 from receipt_extraction.cli import main
 from receipt_extraction.config import load_api_key
-from receipt_extraction.providers.gemini import ExtractionError
+from receipt_extraction.providers.gemini import ExtractionError, generate_items_response
+from receipt_extraction.schemas import CATEGORY_IDS
 from receipt_extraction.validation import ReceiptValidationError, parse_amount, parse_receipt, valid_schema
 
 
@@ -23,7 +24,31 @@ def receipt():
                        "line_total": "7.00", "sub_items": []}], "total": "7.00"}
 
 
+def application_receipt():
+    value = receipt()
+    value.update(merchant="Corner shop", category="groceries")
+    value["items"][0]["category"] = "groceries"
+    return value
+
+
 class ReceiptContractTests(unittest.TestCase):
+    def test_application_metadata_is_required_and_categories_are_restricted(self):
+        value = application_receipt()
+        self.assertEqual(parse_receipt(json.dumps(value), include_metadata=True), value)
+        missing_merchant = application_receipt()
+        del missing_merchant["merchant"]
+        missing_item_category = application_receipt()
+        del missing_item_category["items"][0]["category"]
+        invalid_nested = application_receipt()
+        invalid_nested["items"][0]["sub_items"] = [dict(value["items"][0], category="invented")]
+        for invalid in (receipt(), missing_merchant, missing_item_category, invalid_nested,
+                        dict(value, merchant=123), dict(value, category="invented"), dict(value, category=None)):
+            with self.subTest(invalid=invalid), self.assertRaises(ReceiptValidationError):
+                parse_receipt(json.dumps(invalid), include_metadata=True)
+        value["merchant"] = None
+        value["category"] = "other"
+        self.assertEqual(parse_receipt(json.dumps(value), include_metadata=True), value)
+
     def test_nested_receipt_preserves_printed_strings(self):
         expected = receipt()
         expected["items"][0]["sub_items"] = [dict(expected["items"][0], description="Extra", quantity=None)]
@@ -61,7 +86,7 @@ class GeminiProviderTests(unittest.TestCase):
         Image.new("RGB", (50, 80), "white").save(self.image)
         self.client = Mock()
         self.client.models.generate_content.return_value = SimpleNamespace(
-            candidates=[SimpleNamespace(finish_reason="STOP")], text=json.dumps(receipt()), model_version="test-version",
+            candidates=[SimpleNamespace(finish_reason="STOP")], text=json.dumps(application_receipt()), model_version="test-version",
             usage_metadata=SimpleNamespace(prompt_token_count=100, candidates_token_count=50,
                                            thoughts_token_count=2, total_token_count=152),
         )
@@ -69,15 +94,24 @@ class GeminiProviderTests(unittest.TestCase):
     def test_provider_uses_item_schema_and_returns_common_result(self):
         result = GeminiReceiptExtractor(self.client).extract(self.image)
         self.assertIsInstance(result, ExtractionResult)
-        self.assertEqual(result.receipt, receipt())
+        self.assertEqual(result.receipt, application_receipt())
         self.assertEqual(result.to_dict()["provider"], "gemini")
         self.assertEqual(result.usage["total_tokens"], 152)
         self.assertEqual(result.model_version, "test-version")
         settings = self.client.models.generate_content.call_args.kwargs["config"].model_dump(exclude_none=True, mode="json")
-        self.assertEqual(settings["response_json_schema"]["required"], ["items", "total"])
+        schema = settings["response_json_schema"]
+        self.assertEqual(schema["required"], ["merchant", "category", "items", "total"])
+        self.assertEqual(schema["properties"]["category"]["enum"], list(CATEGORY_IDS))
+        self.assertEqual(schema["properties"]["items"]["items"]["properties"]["category"]["enum"], list(CATEGORY_IDS))
         self.assertNotIn("temperature", settings)
         self.assertNotIn("thinking_budget", settings["thinking_config"])
         self.client.models.generate_content.assert_called_once()
+
+    def test_benchmark_helper_keeps_original_items_only_contract(self):
+        generate_items_response(self.client, self.image)
+        settings = self.client.models.generate_content.call_args.kwargs["config"].model_dump(exclude_none=True, mode="json")
+        self.assertEqual(settings["response_json_schema"]["required"], ["items", "total"])
+        self.assertNotIn("category", settings["response_json_schema"]["properties"]["items"]["items"]["properties"])
 
     def test_incomplete_model_response_is_not_accepted(self):
         self.client.models.generate_content.return_value.candidates[0].finish_reason = "MAX_TOKENS"
@@ -125,8 +159,8 @@ class GeminiProviderTests(unittest.TestCase):
         with patch("receipt_extraction.cli.GeminiReceiptExtractor.from_env", return_value=context), \
              contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             main([str(self.image), "--output", str(output)])
-        self.assertEqual(json.loads(stdout.getvalue()), receipt())
-        self.assertEqual(json.loads(output.read_text()), receipt())
+        self.assertEqual(json.loads(stdout.getvalue()), application_receipt())
+        self.assertEqual(json.loads(output.read_text()), application_receipt())
         self.assertIn("Token usage", stderr.getvalue())
 
 
