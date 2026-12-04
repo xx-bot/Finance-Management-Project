@@ -60,7 +60,7 @@ class ExpenseDetailScreen extends StatelessWidget {
             CategoryIcon(line.category, size: 35), const SizedBox(width: 11),
             Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
               Text(line.description, style: theme.titleSmall), const SizedBox(height: 4),
-              Text([line.category.label, if (line.quantity != null) 'Qty ${line.quantity}'].join(' · '), style: theme.bodySmall),
+            Text([line.category.label, if (line.quantity != null) 'Qty ${line.quantity}'].join(' · '), style: theme.bodySmall),
               if (line.subItems.isNotEmpty) Text(line.subItems.map((value) => value['description'] ?? '').join(' · '), style: theme.bodySmall),
             ])),
             const SizedBox(width: 8), Text(current.currency.format(line.amountMinor), style: theme.titleSmall),
