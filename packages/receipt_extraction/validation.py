@@ -4,40 +4,48 @@ import json
 from decimal import Decimal
 import re
 
-from .schemas import ITEM_FIELDS, Receipt
+from .schemas import CATEGORY_IDS, ITEM_FIELDS, Receipt
 
 
 class ReceiptValidationError(ValueError):
     pass
 
 
-def validate_receipt(value) -> Receipt:
-    if not isinstance(value, dict) or set(value) != {"items", "total"}:
-        raise ReceiptValidationError("Expected exactly items and total")
+def validate_receipt(value, *, include_metadata=False) -> Receipt:
+    fields = {"merchant", "category", "items", "total"} if include_metadata else {"items", "total"}
+    if not isinstance(value, dict) or set(value) != fields:
+        raise ReceiptValidationError("Receipt has missing or unexpected fields")
     if value["total"] is not None and not isinstance(value["total"], str):
         raise ReceiptValidationError("Total must be a printed string or null")
+    if include_metadata:
+        if value["merchant"] is not None and not isinstance(value["merchant"], str):
+            raise ReceiptValidationError("Merchant must be a printed string or null")
+        if value["category"] not in CATEGORY_IDS:
+            raise ReceiptValidationError("Unknown receipt category")
 
     def check_items(items, depth=0):
         if not isinstance(items, list) or depth > 8:
             raise ReceiptValidationError("Invalid item list or excessive subitem depth")
         for item in items:
-            if not isinstance(item, dict) or set(item) != ITEM_FIELDS:
+            if not isinstance(item, dict) or set(item) != ITEM_FIELDS | ({"category"} if include_metadata else set()):
                 raise ReceiptValidationError("Item has missing or unexpected fields")
             if any(item[key] is not None and not isinstance(item[key], str)
                    for key in ITEM_FIELDS - {"sub_items"}):
                 raise ReceiptValidationError("Item values must be printed strings or null")
+            if include_metadata and item["category"] not in CATEGORY_IDS:
+                raise ReceiptValidationError("Unknown item category")
             check_items(item["sub_items"], depth + 1)
 
     check_items(value["items"])
     return value
 
 
-def parse_receipt(text) -> Receipt:
+def parse_receipt(text, *, include_metadata=False) -> Receipt:
     try:
         value = json.loads(text)
     except (json.JSONDecodeError, TypeError) as exc:
         raise ReceiptValidationError("Model returned invalid or incomplete receipt JSON") from exc
-    return validate_receipt(value)
+    return validate_receipt(value, include_metadata=include_metadata)
 
 
 def valid_schema(value):

@@ -61,6 +61,9 @@ coverage/
 /apps/backend/*.sqlite*
 /apps/backend/*.db
 /apps/frontend/dist/
+/apps/backend/bin/
+/apps/backend/coverage.out
+/apps/backend/*.test
 
 # Optional editable installs can place metadata alongside packages
 /packages/*.egg-info/

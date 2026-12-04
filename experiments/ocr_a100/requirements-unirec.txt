@@ -1,0 +1,14 @@
+# Use a separate Python 3.11 kernel with CUDA-enabled torch >=2.6 and matching torchvision.
+transformers==4.49.0
+huggingface-hub>=0.26,<1
+numpy==1.26.4
+opencv-python-headless>=4.8,<4.12
+Pillow>=10
+rapidfuzz>=3
+pyyaml
+imgaug
+lmdb
+pyclipper
+regex
+tqdm
+ipykernel>=6
