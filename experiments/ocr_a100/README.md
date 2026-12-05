@@ -51,7 +51,7 @@ The VLM benchmark tracks schema validity, exact printed totals, SROIE header acc
 
 ### Compare JSON generation with an existing adapter
 
-Install the updated VLM requirements in `receipt-vlm`. The receipt notebooks now default to `receipt_unified_v2` with the original prompt and schema guided decoding. The grammar restricts the output structure and leaves printed values as strings or null. It allows nested modifiers and only allows an end token after a complete object. Select `REVISED_RECEIPT_PROMPT` in the notebook settings to try the alternative prompt in a separate training run.
+Install the updated VLM requirements in `receipt-vlm`. The receipt notebooks now default to `receipt_unified_v2` with the original prompt and schema guided decoding. The grammar restricts the output structure and leaves printed values as strings or null. It allows nested modifiers and only allows an end token after a complete object. Set `PROMPT_VARIANT = "revised"` in the notebook settings to train with the alternate prompt.
 
 Run a comparison before retraining. This command loads the saved LightOnOCR adapter and uses the first five SROIE and five CORD receipts from its existing validation report:
 
@@ -63,5 +63,50 @@ python -m experiments.ocr_a100.compare_json_generation \
 Use the corresponding `best/` path for either Hunyuan version or OCRia-1. Use `--limit 0` to replay all receipts from the saved validation sample. The three runs use the same adapter, receipts, and token budget, first with the saved prompt and original decoding, then with the saved prompt and schema guided decoding, then with the revised prompt and schema guided decoding.
 
 Open `json_comparison/comparison.json` beside `best/` for the scores and the individual JSON reports for raw responses, parse errors, and cases that reached the token limit. The parser rejects duplicate keys in all three variants. Compare the schema pass rate alongside totals and CORD item F1 because a well formed object can still contain wrong values.
+
+### Evaluate grammar and the revised prompt on the full test splits
+
+From the repository root with `receipt-vlm` active, run the four saved receipt adapters sequentially.
+
+```bash
+for model in lighton hunyuan_1_0 hunyuan_1_5 ocria_1; do
+  python -u -m experiments.ocr_a100.compare_json_generation \
+    "outputs/ocr_a100/$model/receipt_unified_v1/full/best" \
+    --split test --dataset both --limit 0 --grammar-and-prompt-only || break
+done
+```
+
+The script checks the prepared SROIE and CORD test splits against each adapter's saved manifest. These adapters share 336 SROIE and 100 CORD test receipts. Each receipt is processed once using the revised prompt and grammar. Open `json_grammar_and_prompt_test/comparison.json` beside each adapter's `best/` folder for the scores, and `grammar_and_prompt.json` in the same directory for raw predictions.
+
+### Evaluate recovery from incomplete JSON
+
+The receipt notebooks retry once with the alternate prompt when constrained decoding returns incomplete JSON or an invalid receipt object. Each attempt uses the same token budget. Reports show how often the retry ran and how many invalid outputs it converted into valid JSON. They retain the first response for review and report any failure that remains after the retry.
+
+Use `--retry-only` to run the same policy on an existing adapter and write the reports under `json_retry/`.
+
+```bash
+python -m experiments.ocr_a100.compare_json_generation \
+  outputs/ocr_a100/hunyuan_1_0/receipt_unified_v1/full/best --retry-only
+```
+
+### Train with the revised prompt
+
+Run the four structured receipt jobs in sequence on the A100. This starts fresh adapters from the same pinned base models, with the same split and training settings as before. The new run name preserves the original adapters. Use validation to decide which adapters to take forward.
+
+```bash
+python -u experiments/ocr_a100/run_queue.py \
+  --jobs lighton hunyuan_1_0 hunyuan_1_5 ocria_1 \
+  --vlm-prompt revised --run-name receipt_revised_v1 --skip-test
+```
+
+Compare the old and new adapters with the same inference prompt and retry behavior so the comparison measures the change in training. This example compares both LightOnOCR adapters on their saved validation receipts. Use the corresponding model directory for the other three jobs.
+
+```bash
+for run in receipt_unified_v1 receipt_revised_v1; do
+  model_run="outputs/ocr_a100/lighton/$run/full"
+  python -m experiments.ocr_a100.compare_json_generation "$model_run/best" \
+    --retry-only --prompt revised --limit 0 --output "$model_run/json_retry_revised" || break
+done
+```
 
 The data prep filters identical images using decoded pixels. It does not detect near-duplicates or establish that the public test sets were absent from any source model's pretraining.

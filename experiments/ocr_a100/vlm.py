@@ -10,7 +10,7 @@ from torch.nn import functional as F
 
 from experiments.ocr_a100.receipt_data import prepared_image, score_receipts, write_json
 from experiments.ocr_a100.receipt_schema import (
-    RECEIPT_PROMPT, SCHEMA_VERSION, generation_schema, parse_generated_receipt,
+    RECEIPT_PROMPT, REVISED_RECEIPT_PROMPT, SCHEMA_VERSION, generation_schema, parse_generated_receipt,
     supervised_answer, valid_receipt,
 )
 
@@ -167,7 +167,7 @@ class VLMReceipt:
         return F.cross_entropy(logits.reshape(-1, logits.shape[-1]).float(), targets.reshape(-1))
 
     @torch.no_grad()
-    def evaluate(self, model, rows, output, name, *, constrained=True, question=None):
+    def evaluate(self, model, rows, output, name, *, constrained=True, question=None, retry_on_invalid=True):
         from transformers import StoppingCriteria
         tokenizer = self.processor.tokenizer
 
@@ -201,11 +201,15 @@ class VLMReceipt:
 
         model.eval()
         device = next(model.parameters()).device
+        question = self.question if question is None else question
         prompt = self.render(self.messages(question), True)
-        predictions = []
-        for row in rows:
-            image = prepared_image(row, self.edge)
-            inputs = self.encode_text(prompt, image).to(device)
+        retry_question = retry_prompt = None
+        if constrained and retry_on_invalid:
+            retry_question = RECEIPT_PROMPT if question == REVISED_RECEIPT_PROMPT else REVISED_RECEIPT_PROMPT
+            retry_prompt = self.render(self.messages(retry_question), True)
+
+        def generate(image, rendered_prompt):
+            inputs = self.encode_text(rendered_prompt, image).to(device)
             start = inputs["input_ids"].shape[1]
             options = (
                 {"logits_processor": [LogitsProcessor(grammar)], "num_beams": 1,
@@ -219,18 +223,37 @@ class VLMReceipt:
             text = tokenizer.decode(new_ids, skip_special_tokens=True,
                                     clean_up_tokenization_spaces=False).strip()
             prediction, parse_error = parse_generated_receipt(text)
+            return {
+                "prediction": prediction, "raw_text": text, "parse_error": parse_error,
+                "schema_valid": valid_receipt(prediction), "generated_tokens": len(new_ids),
+                "at_token_limit": len(new_ids) == self.max_tokens,
+                "latency_seconds": time.perf_counter() - began,
+            }
+
+        predictions = []
+        for index, row in enumerate(rows, start=1):
+            image = prepared_image(row, self.edge)
+            result = generate(image, prompt)
+            if retry_prompt is not None and not result["schema_valid"]:
+                first_attempt = result
+                result = generate(image, retry_prompt)
+                result["latency_seconds"] += first_attempt["latency_seconds"]
+                result["first_attempt"] = first_attempt
             predictions.append({"dataset": row["dataset"], "id": row["id"], "target": row["target"],
-                                "prediction": prediction, "raw_text": text, "parse_error": parse_error,
-                                "schema_valid": valid_receipt(prediction), "generated_tokens": len(new_ids),
-                                "at_token_limit": len(new_ids) == self.max_tokens,
-                                "latency_seconds": time.perf_counter() - began})
+                                **result})
+            if index % 25 == 0:
+                print(f"{name}: {index}/{len(rows)} receipts evaluated", flush=True)
         metrics = score_receipts(predictions)
         for dataset, scores in metrics.items():
             group = [row for row in predictions if row["dataset"] == dataset]
             scores["json_parse_error_rate"] = sum(row["parse_error"] is not None for row in group) / len(group)
             scores["token_limit_rate"] = sum(row["at_token_limit"] for row in group) / len(group)
+            if retry_prompt is not None:
+                retried = [row for row in group if "first_attempt" in row]
+                scores["retry_count"] = len(retried)
+                scores["recovered_count"] = sum(row["schema_valid"] for row in retried)
         write_json(output / f"{name}.json", {
-            "generation": {"constrained": constrained, "question": self.question if question is None else question,
+            "generation": {"constrained": constrained, "question": question, "retry_question": retry_question,
                            "max_new_tokens": self.max_tokens},
             "metrics": metrics, "predictions": predictions,
         })

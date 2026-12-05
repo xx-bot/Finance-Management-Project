@@ -34,6 +34,8 @@ REVISED_RECEIPT_PROMPT = (
     'Escape quotation marks inside strings and return only the JSON object.'
 )
 
+PROMPT_VARIANTS = {"original": RECEIPT_PROMPT, "revised": REVISED_RECEIPT_PROMPT}
+
 
 def generation_schema():
     """Describe the receipt contract for token level JSON constraints."""

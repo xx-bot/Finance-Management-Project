@@ -34,7 +34,7 @@ GPU_CHECK = (
     "print(torch.cuda.get_device_name(0), flush=True)"
 )
 ENV_CHECKS = {
-    "vlm": GPU_CHECK + "; import transformers, peft, datasets",
+    "vlm": GPU_CHECK + "; import transformers, peft, datasets, xgrammar",
     "unirec": GPU_CHECK + "; import transformers, cv2, imgaug, rapidfuzz; "
               "assert transformers.__version__ == '4.49.0', 'UniRec requires Transformers 4.49.0'",
     "nano": "from liteparse import LiteParse, models; import rapidfuzz",
@@ -77,6 +77,8 @@ def settings(job, kind, args):
     values = {"SMOKE_TEST": args.smoke, "EVALUATE_TEST": not (args.smoke or args.skip_test)}
     if kind == "vlm":
         values["MODEL"] = job
+        if args.vlm_prompt:
+            values["PROMPT_VARIANT"] = args.vlm_prompt
     if args.run_name:
         values["RUN_NAME"] = args.run_name
     return values
@@ -86,6 +88,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--jobs", nargs="+", choices=tuple(JOBS), default=REMAINING)
     parser.add_argument("--vlm-env", default="receipt-vlm")
+    parser.add_argument("--vlm-prompt", choices=("original", "revised"),
+                        help="Override the receipt training prompt for VLM jobs.")
     parser.add_argument("--unirec-env", default="receipt-unirec")
     parser.add_argument("--nano-env", default="receipt-nano")
     parser.add_argument("--smoke", action="store_true", help="Run five training updates per model and five nano receipts.")
