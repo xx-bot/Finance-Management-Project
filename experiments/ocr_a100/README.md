@@ -49,4 +49,19 @@ Keep UniRec separate because upstream OpenOCR's UniRec uses Transformers 4.49. T
 
 The VLM benchmark tracks schema validity, exact printed totals, SROIE header accuracy, and CORD item F1. It scores generated responses independently of validation token loss. The 796 CORD training receipts and the portion of the local SROIE training set reserved for training are sufficient for a small adaptation experiment. Use additional labeled photos from the app's intended users and receipt styles to judge deployment performance, particularly on long, blurred or multilingual receipts.
 
+### Compare JSON generation with an existing adapter
+
+Install the updated VLM requirements in `receipt-vlm`. The receipt notebooks now default to `receipt_unified_v2` with the original prompt and schema guided decoding. The grammar restricts the output structure and leaves printed values as strings or null. It allows nested modifiers and only allows an end token after a complete object. Select `REVISED_RECEIPT_PROMPT` in the notebook settings to try the alternative prompt in a separate training run.
+
+Run a comparison before retraining. This command loads the saved LightOnOCR adapter and uses the first five SROIE and five CORD receipts from its existing validation report:
+
+```bash
+python -m experiments.ocr_a100.compare_json_generation \
+  outputs/ocr_a100/lighton/receipt_unified_v1/full/best
+```
+
+Use the corresponding `best/` path for either Hunyuan version or OCRia-1. Use `--limit 0` to replay all receipts from the saved validation sample. The three runs use the same adapter, receipts, and token budget, first with the saved prompt and original decoding, then with the saved prompt and schema guided decoding, then with the revised prompt and schema guided decoding.
+
+Open `json_comparison/comparison.json` beside `best/` for the scores and the individual JSON reports for raw responses, parse errors, and cases that reached the token limit. The parser rejects duplicate keys in all three variants. Compare the schema pass rate alongside totals and CORD item F1 because a well formed object can still contain wrong values.
+
 The data prep filters identical images using decoded pixels. It does not detect near-duplicates or establish that the public test sets were absent from any source model's pretraining.

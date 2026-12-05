@@ -9,7 +9,10 @@ import torch
 from torch.nn import functional as F
 
 from experiments.ocr_a100.receipt_data import prepared_image, score_receipts, write_json
-from experiments.ocr_a100.receipt_schema import RECEIPT_PROMPT, SCHEMA_VERSION, supervised_answer
+from experiments.ocr_a100.receipt_schema import (
+    RECEIPT_PROMPT, SCHEMA_VERSION, generation_schema, parse_generated_receipt,
+    supervised_answer, valid_receipt,
+)
 
 
 @dataclass(frozen=True)
@@ -43,8 +46,7 @@ def snapshot(spec, weights=True):
     return Path(root) / spec.subfolder
 
 
-def load_model(model_name, edge, seed=42):
-    from peft import LoraConfig, get_peft_model
+def load_base(model_name, device, processor_path=None):
     from transformers import (AutoProcessor, HunYuanVLForConditionalGeneration,
                               LightOnOcrForConditionalGeneration, LightOnOcrProcessor,
                               Qwen3_5ForConditionalGeneration)
@@ -55,7 +57,7 @@ def load_model(model_name, edge, seed=42):
                    "qwen": Qwen3_5ForConditionalGeneration}[spec.implementation]
     processor_class = LightOnOcrProcessor if spec.implementation == "lighton" else AutoProcessor
     processor_options = {"fix_mistral_regex": True} if spec.implementation == "lighton" else {}
-    processor = processor_class.from_pretrained(local, **processor_options)
+    processor = processor_class.from_pretrained(processor_path or local, **processor_options)
     base, loading = model_class.from_pretrained(local, dtype=torch.bfloat16, attn_implementation="sdpa",
                                                 output_loading_info=True)
     missing = set(loading.get("missing_keys", ()))
@@ -64,7 +66,13 @@ def load_model(model_name, edge, seed=42):
     unexpected = set(loading.get("unexpected_keys", ()))
     if missing or unexpected or loading.get("mismatched_keys") or loading.get("error_msgs"):
         raise RuntimeError(f"Incomplete checkpoint load for {model_name}: {loading}")
-    base.to("cuda")
+    return base.to(device), processor
+
+
+def load_model(model_name, edge, seed=42, *, question=RECEIPT_PROMPT):
+    from peft import LoraConfig, get_peft_model
+
+    base, processor = load_base(model_name, "cuda")
     base.config.use_cache = False
     base.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     projections = {"q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj",
@@ -72,19 +80,37 @@ def load_model(model_name, edge, seed=42):
     targets = [name for name, module in base.named_modules() if isinstance(module, torch.nn.Linear)
                and ".language_model." in name and name.rsplit(".", 1)[-1] in projections]
     if not targets:
-        raise RuntimeError(f"No language-decoder projection layers matched {model_class.__name__}.")
+        raise RuntimeError(f"No language-decoder projection layers matched {type(base).__name__}.")
     torch.manual_seed(seed)
     model = get_peft_model(base, LoraConfig(r=16, lora_alpha=32, lora_dropout=0.05,
                                             target_modules=targets, bias="none"))
     model.print_trainable_parameters()
-    return model, VLMReceipt(processor, model_name, edge)
+    return model, VLMReceipt(processor, model_name, edge, question)
+
+
+def load_saved_adapter(adapter, device):
+    from peft import PeftModel
+
+    config = json.loads((adapter / "receipt_config.json").read_text(encoding="utf-8"))
+    model_name = config["model"]
+    spec = MODELS[model_name]
+    if (config["repo"], config["revision"], config["subfolder"], config["schema_version"]) != (
+        spec.repo, spec.revision, spec.subfolder, SCHEMA_VERSION
+    ):
+        raise ValueError(f"Adapter configuration does not match the pinned receipt model: {adapter}")
+    base, processor = load_base(model_name, device, processor_path=adapter)
+    model = PeftModel.from_pretrained(base, adapter, is_trainable=False)
+    pipeline = VLMReceipt(processor, model_name, config["image_longest_edge"], config["question"])
+    pipeline.max_tokens = config["max_new_tokens"]
+    return model, pipeline
 
 
 class VLMReceipt:
-    def __init__(self, processor, model_name, edge):
+    def __init__(self, processor, model_name, edge, question=RECEIPT_PROMPT):
         self.processor = processor
         self.model_name = model_name
         self.edge = edge
+        self.question = question
         self.max_tokens = 1536
 
     def render(self, messages, generation):
@@ -95,9 +121,10 @@ class VLMReceipt:
     def encode_text(self, text, image):
         return self.processor(text=[text], images=[image], add_special_tokens=False, return_tensors="pt")
 
-    @staticmethod
-    def messages():
-        return [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": RECEIPT_PROMPT}]}]
+    def messages(self, question=None):
+        return [{"role": "user", "content": [
+            {"type": "image"}, {"type": "text", "text": self.question if question is None else question},
+        ]}]
 
     def encode(self, row, rng=None):
         image = prepared_image(row, self.edge, rng)
@@ -140,7 +167,7 @@ class VLMReceipt:
         return F.cross_entropy(logits.reshape(-1, logits.shape[-1]).float(), targets.reshape(-1))
 
     @torch.no_grad()
-    def evaluate(self, model, rows, output, name):
+    def evaluate(self, model, rows, output, name, *, constrained=True, question=None):
         from transformers import StoppingCriteria
         tokenizer = self.processor.tokenizer
 
@@ -156,26 +183,59 @@ class VLMReceipt:
                         pass
                 return False
 
+        if constrained:
+            import xgrammar
+            from xgrammar.contrib.hf import LogitsProcessor
+
+            eos = model.generation_config.eos_token_id
+            if eos is None:
+                eos = tokenizer.eos_token_id
+            if eos is None:
+                raise ValueError("Constrained receipt decoding requires an EOS token.")
+            tokenizer_info = xgrammar.TokenizerInfo.from_huggingface(
+                tokenizer, vocab_size=model.get_output_embeddings().weight.shape[0], stop_token_ids=eos,
+            )
+            grammar = xgrammar.GrammarCompiler(tokenizer_info).compile_json_schema(
+                generation_schema(), max_whitespace_cnt=4,
+            )
+
         model.eval()
+        device = next(model.parameters()).device
+        prompt = self.render(self.messages(question), True)
         predictions = []
         for row in rows:
             image = prepared_image(row, self.edge)
-            inputs = self.encode_text(self.render(self.messages(), True), image).to("cuda")
+            inputs = self.encode_text(prompt, image).to(device)
             start = inputs["input_ids"].shape[1]
+            options = (
+                {"logits_processor": [LogitsProcessor(grammar)], "num_beams": 1,
+                 "eos_token_id": eos, "forced_eos_token_id": None}
+                if constrained else {"stopping_criteria": [CompleteObject(start)]}
+            )
             began = time.perf_counter()
             generated = model.generate(**inputs, max_new_tokens=self.max_tokens,
-                                       do_sample=False, use_cache=True, stopping_criteria=[CompleteObject(start)])
-            text = tokenizer.decode(generated[0, start:].tolist(), skip_special_tokens=True,
+                                       do_sample=False, use_cache=True, **options)
+            new_ids = generated[0, start:].tolist()
+            text = tokenizer.decode(new_ids, skip_special_tokens=True,
                                     clean_up_tokenization_spaces=False).strip()
-            try:
-                prediction = json.loads(text)
-            except json.JSONDecodeError:
-                prediction = None
+            prediction, parse_error = parse_generated_receipt(text)
             predictions.append({"dataset": row["dataset"], "id": row["id"], "target": row["target"],
-                                "prediction": prediction, "raw_text": text, "latency_seconds": time.perf_counter() - began})
+                                "prediction": prediction, "raw_text": text, "parse_error": parse_error,
+                                "schema_valid": valid_receipt(prediction), "generated_tokens": len(new_ids),
+                                "at_token_limit": len(new_ids) == self.max_tokens,
+                                "latency_seconds": time.perf_counter() - began})
         metrics = score_receipts(predictions)
-        write_json(output / f"{name}.json", {"metrics": metrics, "predictions": predictions})
+        for dataset, scores in metrics.items():
+            group = [row for row in predictions if row["dataset"] == dataset]
+            scores["json_parse_error_rate"] = sum(row["parse_error"] is not None for row in group) / len(group)
+            scores["token_limit_rate"] = sum(row["at_token_limit"] for row in group) / len(group)
+        write_json(output / f"{name}.json", {
+            "generation": {"constrained": constrained, "question": self.question if question is None else question,
+                           "max_new_tokens": self.max_tokens},
+            "metrics": metrics, "predictions": predictions,
+        })
         print(name, metrics, flush=True)
+        return metrics
 
     def save_best(self, model, output):
         spec = MODELS[self.model_name]
@@ -183,7 +243,8 @@ class VLMReceipt:
         self.processor.save_pretrained(output)
         write_json(output / "receipt_config.json", {"model": self.model_name, "repo": spec.repo,
                     "revision": spec.revision, "subfolder": spec.subfolder, "image_longest_edge": self.edge,
-                    "schema_version": SCHEMA_VERSION, "question": RECEIPT_PROMPT, "max_new_tokens": self.max_tokens})
+                    "schema_version": SCHEMA_VERSION, "question": self.question, "max_new_tokens": self.max_tokens,
+                    "constrained_decoding": True})
 
     @staticmethod
     def restore_best(model, output):
