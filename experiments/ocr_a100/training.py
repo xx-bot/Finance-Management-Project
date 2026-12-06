@@ -31,7 +31,9 @@ def run_training(model, rows, output, encode, loss, save_best, restore_best, eva
     counts = {split: dict(Counter(row["dataset"] for row in rows[split])) for split in SPLITS}
     print("Split sizes", counts, flush=True)
 
-    rng = random.Random(seed)
+    shuffle_rng = random.Random(seed)
+    # Image augmentation should leave the seeded training order unchanged.
+    image_rng = random.Random(seed + 1) if augment else None
     train = list(rows["train"])
     val_rows = sample_rows(rows["validation"], 3 if smoke else val_limit, seed)
     report_rows = sample_rows(rows["validation"], 2 if smoke else report_limit, seed)
@@ -72,10 +74,10 @@ def run_training(model, rows, output, encode, loss, save_best, restore_best, eva
     best = math.inf
     log = []
     for epoch in range(1, epochs + 1):
-        rng.shuffle(train)
+        shuffle_rng.shuffle(train)
         model.train()
         for start in range(0, len(train), accumulation):
-            group = [encode(row, rng if augment else None) for row in train[start:start + accumulation]]
+            group = [encode(row, image_rng) for row in train[start:start + accumulation]]
             group_tokens = sum(count for _, count in group)
             optimizer.zero_grad(set_to_none=True)
             mean = 0

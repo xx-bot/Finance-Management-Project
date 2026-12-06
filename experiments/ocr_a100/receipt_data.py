@@ -6,6 +6,7 @@ import random
 import unicodedata
 from collections import Counter, defaultdict
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from PIL import Image, ImageEnhance, ImageOps
 from experiments.ocr_a100.receipt_schema import HEADER_FIELDS, ITEM_FIELDS, labeled_projection, normalized_receipt, valid_receipt
@@ -120,7 +121,14 @@ def cord_rows(manifest_path, cache, include_test=False):
             if fingerprint(image) != signature:
                 raise ValueError(f"CORD image differs from training manifest: {signature}")
             if not path.is_file():
-                image.save(path)
+                # Parallel notebooks may prepare the same image. Publish only complete PNG files.
+                with NamedTemporaryFile(dir=cache, suffix=".png.tmp", delete=False) as staging:
+                    temporary = Path(staging.name)
+                try:
+                    image.save(temporary, format="PNG")
+                    temporary.replace(path)
+                finally:
+                    temporary.unlink(missing_ok=True)
         rows[split].append({"dataset": "cord", "id": signature, "hash": signature,
                             "image": str(path.resolve()), "target": record["target"], "revision": revision})
     return rows

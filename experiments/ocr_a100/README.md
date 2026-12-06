@@ -49,6 +49,19 @@ Keep UniRec separate because upstream OpenOCR's UniRec uses Transformers 4.49. T
 
 The VLM benchmark tracks schema validity, exact printed totals, SROIE header accuracy, and CORD item F1. It scores generated responses independently of validation token loss. The 796 CORD training receipts and the portion of the local SROIE training set reserved for training are sufficient for a small adaptation experiment. Use additional labeled photos from the app's intended users and receipt styles to judge deployment performance, particularly on long, blurred or multilingual receipts.
 
+### Retrain with augmentation and parallel jobs
+
+The queue can train the four receipt VLMs and UniRec with brightness and contrast augmentation. The training split and shuffle order stay fixed. Validation and test use the original images. Start with two simultaneous jobs on a shared A100.
+
+```bash
+python -u experiments/ocr_a100/run_queue.py \
+  --jobs lighton hunyuan_1_0 hunyuan_1_5 ocria_1 unirec \
+  --vlm-prompt original --augment --parallel 2 \
+  --run-name receipt_augmented_v1 --skip-test
+```
+
+`--parallel 5` launches all five jobs together if the GPU has room. Each job shares the compute and memory of the same visible GPU, so more simultaneous jobs can slow the run or exhaust memory. The queue prints a directory under `outputs/ocr_a100/queue_logs/` with an individual log for each parallel job. Training and validation reports go to `outputs/ocr_a100/<model>/receipt_augmented_v1/full/`. OCRia-nano uses an inference-only notebook in this project.
+
 ### Compare JSON generation with an existing adapter
 
 Install the updated VLM requirements in `receipt-vlm`. The receipt notebooks now default to `receipt_unified_v2` with the original prompt and schema guided decoding. The grammar restricts the output structure and leaves printed values as strings or null. It allows nested modifiers and only allows an end token after a complete object. Set `PROMPT_VARIANT = "revised"` in the notebook settings to train with the alternate prompt.
