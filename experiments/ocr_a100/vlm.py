@@ -166,8 +166,7 @@ class VLMReceipt:
             raise RuntimeError("The model did not return the requested answer logits.")
         return F.cross_entropy(logits.reshape(-1, logits.shape[-1]).float(), targets.reshape(-1))
 
-    @torch.no_grad()
-    def evaluate(self, model, rows, output, name, *, constrained=True, question=None, retry_on_invalid=True):
+    def receipt_generator(self, model, *, constrained=True):
         from transformers import StoppingCriteria
         tokenizer = self.processor.tokenizer
 
@@ -201,13 +200,8 @@ class VLMReceipt:
 
         model.eval()
         device = next(model.parameters()).device
-        question = self.question if question is None else question
-        prompt = self.render(self.messages(question), True)
-        retry_question = retry_prompt = None
-        if constrained and retry_on_invalid:
-            retry_question = RECEIPT_PROMPT if question == REVISED_RECEIPT_PROMPT else REVISED_RECEIPT_PROMPT
-            retry_prompt = self.render(self.messages(retry_question), True)
 
+        @torch.no_grad()
         def generate(image, rendered_prompt):
             inputs = self.encode_text(rendered_prompt, image).to(device)
             start = inputs["input_ids"].shape[1]
@@ -229,6 +223,18 @@ class VLMReceipt:
                 "at_token_limit": len(new_ids) == self.max_tokens,
                 "latency_seconds": time.perf_counter() - began,
             }
+
+        return generate
+
+    @torch.no_grad()
+    def evaluate(self, model, rows, output, name, *, constrained=True, question=None, retry_on_invalid=True):
+        generate = self.receipt_generator(model, constrained=constrained)
+        question = self.question if question is None else question
+        prompt = self.render(self.messages(question), True)
+        retry_question = retry_prompt = None
+        if constrained and retry_on_invalid:
+            retry_question = RECEIPT_PROMPT if question == REVISED_RECEIPT_PROMPT else REVISED_RECEIPT_PROMPT
+            retry_prompt = self.render(self.messages(retry_question), True)
 
         predictions = []
         for index, row in enumerate(rows, start=1):

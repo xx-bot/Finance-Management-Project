@@ -29,6 +29,15 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	var provider extraction.Extractor
+	if settings.ExtractionProvider == "gemini" {
+		provider, err = extraction.NewGemini(settings.GeminiKey, settings.GeminiModel, settings.MaxOutputTokens)
+	} else {
+		provider, err = extraction.NewOCRia(settings.OCRiaURL, settings.OCRiaToken)
+	}
+	if err != nil {
+		return err
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	startup, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -41,10 +50,6 @@ func run() error {
 	if err = db.Migrate(startup); err != nil {
 		return err
 	}
-	provider, err := extraction.NewGemini(settings.GeminiKey, settings.GeminiModel, settings.MaxOutputTokens)
-	if err != nil {
-		return err
-	}
 	handler, err := httpapi.New(db, provider, httpapi.Options{SessionTTL: settings.SessionTTL, ExtractionTimeout: settings.ExtractionTimeout,
 		AllowRegistration: settings.AllowRegistration, ExtractionConcurrency: settings.ExtractionConcurrency})
 	if err != nil {
@@ -53,7 +58,8 @@ func run() error {
 	server := &http.Server{Addr: settings.Address, Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 125 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 * 1024}
 	failed := make(chan error, 1)
 	go func() {
-		slog.Info("backend listening", "address", settings.Address, "extraction_configured", provider.Configured())
+		slog.Info("backend listening", "address", settings.Address, "extraction_provider", settings.ExtractionProvider,
+			"extraction_configured", provider.Configured())
 		failed <- server.ListenAndServe()
 	}()
 	select {

@@ -15,6 +15,7 @@ import (
 
 type Config struct {
 	Address, DatabaseURL, GeminiKey, GeminiModel string
+	ExtractionProvider, OCRiaURL, OCRiaToken     string
 	SessionTTL, ExtractionTimeout                time.Duration
 	AllowRegistration                            bool
 	MaxOutputTokens, ExtractionConcurrency       int
@@ -41,7 +42,11 @@ func Load(envFile string) (Config, error) {
 		}
 	}
 	c := Config{Address: value("HTTP_ADDR", ":8080"), DatabaseURL: os.Getenv("DATABASE_URL"),
-		GeminiKey: strings.TrimSpace(os.Getenv("GEMINI_API_KEY")), GeminiModel: value("GEMINI_MODEL", "gemini-3.5-flash-lite")}
+		GeminiKey: strings.TrimSpace(os.Getenv("GEMINI_API_KEY")), GeminiModel: value("GEMINI_MODEL", "gemini-3.5-flash-lite"),
+		ExtractionProvider: value("EXTRACTION_PROVIDER", "ocria"), OCRiaURL: value("OCRIA_URL", ""), OCRiaToken: value("OCRIA_TOKEN", "")}
+	if c.ExtractionProvider != "ocria" && c.ExtractionProvider != "gemini" {
+		return c, fmt.Errorf("EXTRACTION_PROVIDER must be ocria or gemini")
+	}
 	if c.GeminiKey == "your_gemini_api_key_here" {
 		c.GeminiKey = ""
 	}

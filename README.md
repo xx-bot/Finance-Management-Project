@@ -1,26 +1,27 @@
 # Finance Management
 
-Receipt extraction, a Flutter mobile finance app, and a **Go backend with PostgreSQL**, with Gemini as the current extraction provider and local model research kept in a separate experiment area.
+Receipt extraction, a Flutter mobile finance app, and a **Go backend with PostgreSQL**. The backend defaults to the fine-tuned OCRia-1 receipt adapter and can also use Gemini.
 
-The Go API provides accounts, authenticated receipt extraction, expense storage, budgets, and spending summaries. Gemini extracts the merchant, purchased items and total, and suggests receipt/item categories. The Flutter app prefills these suggestions in an editable review screen, provides a local SQLite ledger, and supports in-app registration/sign-in with secure session storage. Synchronization of local expenses with PostgreSQL is not implemented yet. The reusable Python extractor and model experiments remain available separately.
+The Go API provides accounts, authenticated receipt extraction, expense storage, budgets, and spending summaries. The Flutter app prefills the receipt in an editable review screen, provides a local SQLite ledger, and supports in-app registration/sign-in with secure session storage. Synchronization of local expenses with PostgreSQL is not implemented yet.
 
 ## Backend: Go, PostgreSQL, and Docker Compose
 
-The backend lives in [apps/backend](apps/backend). It uses Go's standard HTTP router, PostgreSQL through `pgx`, and a Go implementation of the shared Gemini receipt contract. The Go service calls Gemini directly; it does not need a Python process or GPU.
+The backend lives in [apps/backend](apps/backend). It uses Go's standard HTTP router and PostgreSQL through `pgx`. The [OCRia-1 worker](apps/ocria/worker.py) runs on a separate GPU host or alongside a native Go backend. Flutter continues to use the Go API.
 
 ### Start the backend
 
-Install Docker Engine and the Docker Compose plugin. Run commands from the repository root. On a fresh checkout, copy `.env.example` to `.env`; keep your existing `.env` if it already contains your Gemini key.
+Install Docker Engine and the Docker Compose plugin. Run commands from the repository root. On a fresh checkout, copy `.env.example` to `.env`.
 
 Set these values in the root `.env`:
 
 ```dotenv
-GEMINI_API_KEY=your_gemini_api_key_here
-GEMINI_MODEL=gemini-3.5-flash-lite
 POSTGRES_PASSWORD=your_random_database_password
+EXTRACTION_PROVIDER=ocria
+OCRIA_URL=https://your-gpu-worker.example
+OCRIA_TOKEN=your_shared_worker_token
 ```
 
-Generate a password with `python3 -c 'import secrets; print(secrets.token_urlsafe(32))'`, then put that value in `POSTGRES_PASSWORD`. The initial setup in this workspace has already added a generated PostgreSQL password to the local `.env` while preserving existing entries. Compose requires a nonempty password. The API can start without a Gemini key; extraction returns HTTP 503 until a key is configured.
+Generate independent values for the database password and worker token with `python3 -c 'import secrets; print(secrets.token_urlsafe(32))'`. Set `OCRIA_URL` to the worker base URL reachable from the Go process (inside the container for Compose deployments). The API can start with an empty worker URL, in which case receipt extraction returns HTTP 503.
 
 ```bash
 docker compose up --build -d
@@ -28,7 +29,7 @@ docker compose ps
 curl http://127.0.0.1:8080/health/ready
 ```
 
-The readiness response includes `status: ready` and whether extraction is configured. It checks PostgreSQL connectivity; it does not make a Gemini request or verify model access. Migrations apply automatically at server startup and are recorded with checksums under a database lock.
+The readiness response checks PostgreSQL connectivity and reports whether extraction settings are present. Migrations apply automatically at server startup and are recorded with checksums under a database lock. Verify model access with an authenticated receipt upload.
 
 Compose publishes the API on `127.0.0.1:8080` by default. PostgreSQL stays on the internal Docker network. `BACKEND_PORT` can select a different host port. Database files live in the named `postgres_data` volume, mounted at `/var/lib/postgresql` for PostgreSQL 18. Normal `docker compose down` preserves this volume; `docker compose down -v` removes it and its records. Changing the password in `.env` does not rotate credentials in an already initialized database.
 
@@ -41,6 +42,19 @@ docker compose down
 ```
 
 To apply changed environment settings, use `docker compose up -d --force-recreate backend`. Restarting an existing container alone does not replace its environment.
+
+### Run the OCRia-1 worker
+
+On a CUDA host with BF16 support and sufficient VRAM, such as the A100 used for the benchmark, install CUDA-enabled PyTorch and torchvision followed by the experiment dependencies. Copy the complete saved `best/` directory from the OCRia-1 benchmark to the GPU host. On startup, the worker loads that LoRA adapter and downloads the pinned base weights from Hugging Face if they are missing from the cache.
+
+```bash
+python -m pip install -r experiments/ocr_a100/requirements-vlm.txt
+python -m apps.ocria.worker --adapter outputs/ocr_a100/ocria_1/receipt_unified_v1/full/best
+```
+
+Export the same `OCRIA_TOKEN` in the worker's environment before starting it. The worker binds to `127.0.0.1:8090` by default. Use `OCRIA_URL=http://127.0.0.1:8090` for a native Go backend on the same host. For Compose or a remote backend, use a reachable address via a private network or an HTTPS reverse proxy. The worker processes one receipt at a time.
+
+OCRia-1 fills the merchant, items, and total. It uses `other` for categories, which users can edit before saving. To use Gemini's category suggestions, select `EXTRACTION_PROVIDER=gemini` and set `GEMINI_API_KEY` in the root `.env`. `GEMINI_MODEL` defaults to `gemini-3.5-flash-lite`.
 
 ### Accounts and API endpoints
 
@@ -82,7 +96,7 @@ All `/api` endpoints below except registration and login require `Authorization:
 | PUT | `/api/budgets/{currency}` | Set `{"amount_minor": ...}` for IDR, MYR, or USD. |
 | GET | `/api/summary?currency=MYR&month=2026-11` | Paid total, expense count, budget, category allocations, and daily totals. |
 
-Extraction accepts JPEG, PNG, and WebP files up to 15 MiB and 25 million pixels, with a 16 MiB multipart body limit. The final base64-encoded request must also fit Gemini's 20 MB inline request limit; oversized requests return HTTP 413 before contacting Google. Images are forwarded to Gemini and are not retained on the server. It returns the common receipt payload wrapped under `receipt`, plus `provider`, `model`, `model_version`, and `usage`. A successful extraction **does not create a saved expense**. The user reviews it before a separate expense write. There are no automatic Gemini retries. Per-account extraction limits and a configurable concurrency cap reduce duplicate work; Google's own quotas still apply.
+Extraction accepts JPEG, PNG, and WebP files up to 15 MiB and 25 million pixels, with a 16 MiB multipart body limit. Requests to Gemini must also fit its 20 MB inline limit. The backend forwards images to the selected provider and returns the common payload under `receipt`, with `provider`, `model`, `usage`, and `model_version` when supplied. The user reviews the response before saving it with a separate expense request. Per-account limits and a configurable concurrency cap apply to extraction.
 
 For example, save a reviewed expense:
 
@@ -111,10 +125,11 @@ apps/backend/
   internal/config/               Environment and root .env loading
   internal/auth/                 Password hashes and opaque session tokens
   internal/domain/               Receipt schema, expense validation, allocations
-  internal/extraction/           Gemini HTTP client behind an Extractor interface
+  internal/extraction/           OCRia-1 and Gemini clients behind an Extractor interface
   internal/httpapi/              Routes, authentication, uploads, request limits
   internal/store/                PostgreSQL queries and embedded SQL migrations
   Dockerfile                     Runtime build and a separate test target
+apps/ocria/worker.py              GPU-powered OCRia-1 worker
 compose.yaml                     Go API, PostgreSQL, and optional test runner
 ```
 
@@ -347,7 +362,7 @@ apps/
   frontend/                       Flutter mobile app; local SQLite expense storage
 packages/
   receipt_extraction/
-    providers/gemini.py           Current hosted extraction provider
+    providers/gemini.py           Hosted Gemini extractor for the Python CLI
     interfaces.py                 Provider interface and extraction result
     schemas.py                    Common receipt/item definitions and API schema
     validation.py                 Structural checks and explicit decimal parsing
@@ -400,7 +415,7 @@ print(result["usage"])
 
 `ExtractionResult` separates the common receipt payload from provider/model metadata and token usage. A future local provider can implement `extract(image_path)` and return the same result type. The application should depend on that contract; experiments should not be imported into backend startup.
 
-The Go backend implements the same application receipt contract independently and calls Gemini directly. Keep this Python package available for CLI use, benchmarks, and experiments. The mobile app currently stores reviewed expenses locally; connecting its ledger to the Go expense endpoints is a separate next step.
+The Go backend implements the same receipt contract and can call either the OCRia-1 worker or Gemini. The Python package supports Gemini CLI use, benchmarks, and experiments. The mobile app currently stores reviewed expenses locally.
 
 For known currency conventions, the validation module provides exact decimal parsing:
 
@@ -448,7 +463,7 @@ The confidence utilities were designed for flat receipt fields, so use `--no-con
 
 Both create separate adapters under `outputs/` and preserve a 768-pixel image setting. Start with `MAX_STEPS = 5` before a full A100 training run. No model is promoted into the application automatically.
 
-The downloaded CORD export records three epochs and 300 optimizer updates. Validation token loss decreased from 0.2024 to 0.1730. This is not extraction accuracy; observed failures on real receipts are why Gemini is the current application provider.
+The downloaded CORD export records three epochs and 300 optimizer updates. Validation token loss decreased from 0.2024 to 0.1730. Observed failures on real receipts led to the use of Gemini in the earlier application version.
 
 ### Benchmark and visualizations
 
@@ -524,4 +539,4 @@ This local rule is not pushed to GitHub. README remains trackable, and the share
 
 ## Next application work
 
-Synchronize the SQLite ledger with the Go expense and budget endpoints. Expand real Gemini evaluation on representative receipts, including merchant extraction and category suggestions. Keep user review before saving financial records and Gemini as the working baseline while experimenting with other models independently.
+Synchronize the SQLite ledger with the Go expense and budget endpoints. Evaluate extraction on representative receipts, including merchant extraction and category suggestions. Keep user review before saving financial records.

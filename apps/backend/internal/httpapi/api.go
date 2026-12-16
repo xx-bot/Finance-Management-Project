@@ -265,7 +265,7 @@ func (a *API) logout(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) extract(w http.ResponseWriter, r *http.Request) {
 	if !a.extractor.Configured() {
-		fail(w, 503, "extraction_unavailable", "Set GEMINI_API_KEY on the backend to enable extraction.")
+		fail(w, 503, "extraction_unavailable", "Receipt extraction is not configured on the backend.")
 		return
 	}
 	if !a.limiter.allow("extract:"+currentUser(r).ID, 6) {

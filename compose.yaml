@@ -8,6 +8,9 @@ x-backend-environment: &backend-environment
   POSTGRES_USER: ${POSTGRES_USER:-pocket}
   POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the root .env}
   POSTGRES_SSLMODE: disable
+  EXTRACTION_PROVIDER: ${EXTRACTION_PROVIDER:-ocria}
+  OCRIA_URL: ${OCRIA_URL:-}
+  OCRIA_TOKEN: ${OCRIA_TOKEN:-}
   GEMINI_API_KEY: ${GEMINI_API_KEY:-}
   GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
   GEMINI_MAX_OUTPUT_TOKENS: ${GEMINI_MAX_OUTPUT_TOKENS:-4096}
@@ -62,6 +65,8 @@ services:
       target: test
     environment:
       <<: *backend-environment
+      OCRIA_URL: ""
+      OCRIA_TOKEN: ""
       GEMINI_API_KEY: ""
       TEST_DATABASE: "true"
     depends_on:
